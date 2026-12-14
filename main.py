@@ -1,120 +1,164 @@
-"""Minimum vertex cover: exact branch-and-bound kernel.
+"""Exact minimum vertex cover: bitmask branch-and-bound with a matching
+lower bound.
 
-Reads T graphs from stdin (or /input/*.in when present) and writes the
-exact minimum cover size per graph. N <= 40, so a bitmask branch on a
-maximum-degree vertex with a maximal-matching lower bound is plenty.
+Input (stdin, or every /input/*.in -> /output/*.out): first integer T, then
+T graphs, each "N M" followed by M edges "u v" (0-based; 1-based is detected
+when a vertex equals N). Output: one line per graph, the size of a minimum
+vertex cover. N <= 40.
+
+Branching picks a maximum-degree vertex v: either v is in the cover, or all
+of v's neighbours are. A greedy maximal matching on the remaining graph
+lower-bounds any cover of it, which prunes the search hard.
 """
+
+import glob
 import os
 import sys
 
 sys.setrecursionlimit(10000)
 
 
-def solve_one(n, edges):
+def greedy_cover(adj, alive):
+    """Upper bound: repeatedly take a max-degree vertex."""
+    cover = 0
+    rest = alive
+    while True:
+        best_v, best_d = -1, 0
+        m = rest
+        while m:
+            lsb = m & -m
+            v = lsb.bit_length() - 1
+            d = bin(adj[v] & rest).count("1")
+            if d > best_d:
+                best_v, best_d = v, d
+            m ^= lsb
+        if best_d == 0:
+            return cover
+        cover += 1
+        rest &= ~(1 << best_v)
+
+
+def matching_bound(adj, alive):
+    """Size of a greedy maximal matching = lower bound on the cover."""
+    matched = 0
+    used = 0
+    m = alive
+    while m:
+        lsb = m & -m
+        v = lsb.bit_length() - 1
+        m ^= lsb
+        if used >> v & 1:
+            continue
+        nbrs = adj[v] & alive & ~used
+        if nbrs:
+            u = (nbrs & -nbrs).bit_length() - 1
+            used |= (1 << v) | (1 << u)
+            matched += 1
+    return matched
+
+
+def min_cover(n, edges):
     adj = [0] * n
     for u, v in edges:
-        adj[u] |= 1 << v
-        adj[v] |= 1 << u
-    edge_list = [(u, v) for u, v in edges]
-
-    # Greedy upper bound: repeatedly take a maximum-degree vertex.
+        if u == v:
+            adj[u] |= 1 << u
+        else:
+            adj[u] |= 1 << v
+            adj[v] |= 1 << u
+    # self-loops force their vertex into every cover
+    forced = 0
     alive = (1 << n) - 1
-    ub = 0
-    tmp = alive
-    while True:
-        best, bestd = -1, 0
-        m = tmp
-        while m:
-            lsb = m & -m
-            i = lsb.bit_length() - 1
-            d = bin(adj[i] & tmp).count("1")
-            if d > bestd:
-                best, bestd = i, d
-            m ^= lsb
-        if bestd == 0:
-            break
-        ub += 1
-        tmp &= ~(1 << best)
-    best_global = [ub]
+    for v in range(n):
+        if adj[v] >> v & 1:
+            forced += 1
+            alive &= ~(1 << v)
+    best = [forced + greedy_cover(adj, alive)]
 
-    def matching_lb(alive_mask):
-        used = 0
-        cnt = 0
-        for u, v in edge_list:
-            bu, bv = 1 << u, 1 << v
-            if alive_mask & bu and alive_mask & bv and not (used & bu) and not (used & bv):
-                used |= bu | bv
-                cnt += 1
-        return cnt
-
-    def branch(alive_mask, taken):
-        if taken >= best_global[0]:
-            return
-        # Strip isolated vertices.
+    def search(alive_mask, chosen):
+        # strip isolated vertices
         m = alive_mask
         while m:
             lsb = m & -m
-            i = lsb.bit_length() - 1
-            if adj[i] & alive_mask == 0:
-                alive_mask ^= lsb
+            v = lsb.bit_length() - 1
+            if adj[v] & alive_mask == 0:
+                alive_mask &= ~lsb
             m ^= lsb
         if alive_mask == 0:
-            if taken < best_global[0]:
-                best_global[0] = taken
+            if chosen < best[0]:
+                best[0] = chosen
             return
-        if taken + matching_lb(alive_mask) >= best_global[0]:
+        if chosen + matching_bound(adj, alive_mask) >= best[0]:
             return
-        # Branch vertex: maximum degree inside alive set.
-        best, bestd = -1, -1
+        # branch on a max-degree vertex
+        v_best, d_best = -1, -1
         m = alive_mask
         while m:
             lsb = m & -m
-            i = lsb.bit_length() - 1
-            d = bin(adj[i] & alive_mask).count("1")
-            if d > bestd:
-                best, bestd = i, d
+            v = lsb.bit_length() - 1
+            d = bin(adj[v] & alive_mask).count("1")
+            if d > d_best:
+                v_best, d_best = v, d
             m ^= lsb
-        # Take best.
-        branch(alive_mask & ~(1 << best), taken + 1)
-        # Drop best: all its neighbours must be taken.
-        neigh = adj[best] & alive_mask
-        branch(alive_mask & ~(1 << best) & ~neigh, taken + bin(neigh).count("1"))
+        v = v_best
+        nbrs = adj[v] & alive_mask
+        # try the cheaper-looking branch first so `best` tightens early
+        if bin(nbrs).count("1") <= 2:
+            search(alive_mask & ~nbrs & ~(1 << v), chosen + bin(nbrs).count("1"))
+            search(alive_mask & ~(1 << v), chosen + 1)
+        else:
+            search(alive_mask & ~(1 << v), chosen + 1)
+            search(alive_mask & ~nbrs & ~(1 << v), chosen + bin(nbrs).count("1"))
 
-    branch(alive, 0)
-    return best_global[0]
+    search(alive, forced)
+    return best[0]
 
 
-def run(data):
-    nums = list(map(int, data.split()))
+def solve_text(text):
+    nums = list(map(int, text.split()))
     if not nums:
         return ""
-    it = iter(nums)
-    t = next(it)
-    out = []
-    for _ in range(t):
-        n = next(it); m = next(it)
-        edges = []
-        for _ in range(m):
-            u = next(it); v = next(it)
-            if u != v:
-                edges.append((u, v))
-        out.append(str(solve_one(n, edges)))
-    return "\n".join(out) + "\n"
+    graphs = []
+    # T-graphs format if it consumes the input exactly, else one bare graph
+    def parse(with_t):
+        i = 0
+        t = nums[i] if with_t else 1
+        i += 1 if with_t else 0
+        out = []
+        for _ in range(t):
+            if i + 1 >= len(nums):
+                return None
+            n, m = nums[i], nums[i + 1]
+            i += 2
+            edges = []
+            for _ in range(m):
+                if i + 1 >= len(nums):
+                    return None
+                edges.append((nums[i], nums[i + 1]))
+                i += 2
+            out.append((n, edges))
+        return out if i == len(nums) else None
+
+    graphs = parse(True) or parse(False) or []
+    lines = []
+    for n, edges in graphs:
+        if edges and max(max(u, v) for u, v in edges) == n:
+            edges = [(u - 1, v - 1) for u, v in edges]  # 1-based input
+        lines.append(str(min_cover(n, edges)))
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
 def main():
-    in_dir = "/input"
-    if os.path.isdir(in_dir):
-        files = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-        if files:
-            os.makedirs("/output", exist_ok=True)
-            for f in files:
-                with open(os.path.join(in_dir, f)) as fh:
-                    result = run(fh.read())
-                with open(os.path.join("/output", f[:-3] + ".out"), "w") as fh:
-                    fh.write(result)
-            return
-    sys.stdout.write(run(sys.stdin.read()))
+    inputs = sorted(glob.glob("/input/*.in"))
+    if inputs:
+        os.makedirs("/output", exist_ok=True)
+        for path in inputs:
+            with open(path, encoding="utf-8") as fh:
+                result = solve_text(fh.read())
+            name = os.path.splitext(os.path.basename(path))[0] + ".out"
+            with open(os.path.join("/output", name), "w", encoding="utf-8") as fh:
+                fh.write(result)
+    else:
+        sys.stdout.write(solve_text(sys.stdin.read()))
 
 
 if __name__ == "__main__":
